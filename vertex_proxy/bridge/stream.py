@@ -8,6 +8,8 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx2
+
 from ..errors import Dialect, ErrorKind, ProxyError
 from .response import finish_reason, openai_usage
 
@@ -26,19 +28,35 @@ class StreamTranslator:
         self._blocks_with_arguments: set[int] = set()
         self._usage: dict[str, Any] = {}
         self._finished = False
+        self._finish_sent = False
 
     async def translate(self, lines: AsyncIterator[str]) -> AsyncIterator[bytes]:
-        async for line in lines:
-            if not line.startswith("data:"):
-                continue
-            try:
-                event = json.loads(line[5:].strip())
-            except json.JSONDecodeError:
-                continue
-            for chunk in self.on_event(event):
-                yield chunk
-            if self._finished:
-                return
+        failure: str | None = None
+        try:
+            async for line in lines:
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                for chunk in self.on_event(event):
+                    yield chunk
+                if self._finished:
+                    return
+        except httpx2.HTTPError as exc:
+            failure = f"vertex-proxy: upstream stream failed: {exc}"
+        # The upstream ended without message_stop. Once message_delta has sent the
+        # finish_reason the reply is complete, so only the usage chunk and [DONE]
+        # are missing; before that the partial reply must not look complete.
+        if self._finish_sent:
+            if self._include_usage:
+                yield self._usage_chunk()
+            yield DONE
+            return
+        message = failure or "vertex-proxy: upstream stream ended early"
+        yield ProxyError(502, ErrorKind.UPSTREAM, message).to_sse(Dialect.OPENAI)
+        yield DONE
 
     def on_event(self, event: dict[str, Any]) -> list[bytes]:
         kind = event.get("type")
@@ -55,6 +73,7 @@ class StreamTranslator:
         if kind == "content_block_stop":
             return self._block_stop(event.get("index", 0))
         if kind == "message_delta":
+            self._finish_sent = True
             self._add_usage(event.get("usage"))
             reason = finish_reason(
                 event.get("delta", {}).get("stop_reason"), bool(self._tool_index_by_block)

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A Claude stream that ends without `message_stop` no longer closes silently on the OpenAI Chat Completions routes: before `message_delta` the client gets an upstream error followed by `[DONE]`, and after it the usage chunk (when requested) and `[DONE]` are still sent.
+
 ## [0.6.0] - 2026-11-16
 
 ### Added

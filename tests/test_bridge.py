@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
@@ -263,7 +264,7 @@ async def test_streamed_tool_call_cut_off_by_max_tokens_finishes_with_length() -
         {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}},
     )
     chunks = await _collect(StreamTranslator("m"), lines)
-    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+    assert chunks[-2]["choices"][0]["finish_reason"] == "length"
 
 
 async def test_streamed_tool_call_with_end_turn_finishes_with_tool_calls() -> None:
@@ -276,7 +277,7 @@ async def test_streamed_tool_call_with_end_turn_finishes_with_tool_calls() -> No
         {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
     )
     chunks = await _collect(StreamTranslator("m"), lines)
-    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
 
 
 def test_tool_only_response_has_null_content() -> None:
@@ -300,13 +301,16 @@ def _events(*events: dict[str, Any]) -> list[str]:
     return lines
 
 
-async def _collect(translator: StreamTranslator, lines: list[str]) -> list[Any]:
+async def _collect(
+    translator: StreamTranslator, lines: list[str] | AsyncIterator[str]
+) -> list[Any]:
     async def source() -> AsyncIterator[str]:
+        assert isinstance(lines, list)
         for line in lines:
             yield line
 
     out: list[Any] = []
-    async for chunk in translator.translate(source()):
+    async for chunk in translator.translate(source() if isinstance(lines, list) else lines):
         text = chunk.decode()
         assert text.startswith("data: ") and text.endswith("\n\n")
         payload = text[6:-2]
@@ -434,6 +438,45 @@ async def test_nothing_is_emitted_after_message_stop() -> None:
     assert await _collect(StreamTranslator("m"), lines) == ["[DONE]"]
 
 
+async def test_stream_that_ends_before_message_delta_reports_an_error() -> None:
+    lines = _events(
+        {"type": "message_start", "message": {"usage": {"input_tokens": 5}}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "partial"},
+        },
+    )
+    chunks = await _collect(StreamTranslator("m"), lines)
+    assert chunks[-1] == "[DONE]"
+    assert "ended early" in chunks[-2]["error"]["message"]
+
+
+async def test_stream_that_ends_after_message_delta_still_finishes() -> None:
+    lines = _events(
+        {"type": "message_start", "message": {"usage": {"input_tokens": 5}}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 3},
+        },
+    )
+    chunks = await _collect(StreamTranslator("m", include_usage=True), lines)
+    assert chunks[-1] == "[DONE]"
+    assert chunks[-2]["usage"]["completion_tokens"] == 3
+    assert all("error" not in chunk for chunk in chunks if chunk != "[DONE]")
+
+
+async def test_stream_transport_failure_reports_an_error() -> None:
+    async def source() -> AsyncIterator[str]:
+        yield _events({"type": "message_start", "message": {}})[1]
+        raise httpx2.ReadError("connection dropped")
+
+    chunks = await _collect(StreamTranslator("m"), source())
+    assert chunks[-1] == "[DONE]"
+    assert "upstream stream failed" in chunks[-2]["error"]["message"]
+
+
 def test_consecutive_turns_with_the_same_role_are_merged() -> None:
     body = openai_to_anthropic(
         {
@@ -539,9 +582,15 @@ async def test_tool_with_arguments_gets_no_extra_object() -> None:
             "delta": {"type": "input_json_delta", "partial_json": '{"a":1}'},
         },
         {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+        {"type": "message_stop"},
     )
     chunks = await _collect(StreamTranslator("m"), lines)
-    args = [c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] for c in chunks]
+    args = [
+        c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+        for c in chunks
+        if c != "[DONE]" and "tool_calls" in c["choices"][0]["delta"]
+    ]
     assert "".join(args) == '{"a":1}'
 
 
